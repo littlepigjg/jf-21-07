@@ -1,6 +1,33 @@
 import { create } from 'zustand';
-import type { Frame, Caption, CropConfig, ExportConfig } from '@/types';
+import type {
+  Frame,
+  Caption,
+  CropConfig,
+  ExportConfig,
+  FilterInstance,
+  FilterPreset,
+  CustomFilterDefinition,
+  PipelineExecutionMode,
+  FilterBlendMode,
+  PipelineStats,
+  ShaderValidationResult,
+  FilterPipelinePlugin,
+} from '@/types';
 import { generateId, cloneImageData, createBlankImageData } from '@/utils/imageUtils';
+import {
+  getGlobalRenderer,
+  getGlobalPresetManager,
+  getGlobalPluginManager,
+  getFilterDefinition,
+  getDefaultParams,
+  getFilterCategories,
+  getFiltersByCategory,
+  getAllFilterDefinitions,
+  getAllCustomFilters,
+  registerCustomFilter,
+  unregisterCustomFilter,
+  getBuiltInPresets,
+} from '@/filters';
 
 interface EditorStore {
   frames: Frame[];
@@ -15,6 +42,14 @@ interface EditorStore {
   canvasHeight: number;
   showImportDialog: boolean;
   showExportDialog: boolean;
+
+  filters: FilterInstance[];
+  filterPresets: FilterPreset[];
+  customFilters: CustomFilterDefinition[];
+  pipelineMode: PipelineExecutionMode;
+  showFilterPanel: boolean;
+  activePresetId?: string;
+  lastPipelineStats?: PipelineStats;
 
   setFrames: (frames: Frame[]) => void;
   setSelectedFrameIndex: (index: number) => void;
@@ -37,6 +72,41 @@ interface EditorStore {
 
   setCrop: (crop: Partial<CropConfig>) => void;
   setExportConfig: (config: Partial<ExportConfig>) => void;
+
+  addFilter: (filterId: string, params?: Record<string, number | number[] | boolean>) => void;
+  removeFilter: (filterInstanceId: string) => void;
+  updateFilter: (filterInstanceId: string, updates: Partial<FilterInstance>) => void;
+  updateFilterParams: (filterInstanceId: string, params: Record<string, number | number[] | boolean>) => void;
+  setFilterEnabled: (filterInstanceId: string, enabled: boolean) => void;
+  setFilterOrder: (filterInstanceId: string, order: number) => void;
+  moveFilter: (fromIndex: number, toIndex: number) => void;
+  setFilterOpacity: (filterInstanceId: string, opacity: number) => void;
+  setFilterBlendMode: (filterInstanceId: string, blendMode: FilterBlendMode) => void;
+  setFilterGroup: (filterInstanceId: string, group: number | undefined) => void;
+  clearFilters: () => void;
+  duplicateFilter: (filterInstanceId: string) => void;
+
+  setPipelineMode: (mode: PipelineExecutionMode) => void;
+  setShowFilterPanel: (show: boolean) => void;
+  applyFilterPipeline: (imageData: ImageData) => ImageData | null;
+  validateCustomShader: (fragment: string) => ShaderValidationResult;
+
+  refreshPresets: () => void;
+  applyPreset: (presetId: string) => void;
+  saveAsPreset: (name: string, description?: string, tags?: string[]) => FilterPreset | null;
+  deletePreset: (presetId: string) => boolean;
+  duplicatePreset: (presetId: string, newName?: string) => FilterPreset | null;
+  updatePreset: (presetId: string, updates: Partial<FilterPreset>) => FilterPreset | null;
+  exportPreset: (presetId: string) => string | null;
+  importPreset: (json: string) => FilterPreset | null;
+  setActivePreset: (presetId: string | undefined) => void;
+
+  addCustomFilter: (def: CustomFilterDefinition) => void;
+  removeCustomFilter: (id: string) => boolean;
+  refreshCustomFilters: () => void;
+
+  registerPlugin: (plugin: FilterPipelinePlugin) => Promise<boolean>;
+  unregisterPlugin: (pluginId: string) => Promise<boolean>;
 
   clearAll: () => void;
 }
@@ -72,6 +142,14 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   canvasHeight: 480,
   showImportDialog: false,
   showExportDialog: false,
+
+  filters: [],
+  filterPresets: getBuiltInPresets(),
+  customFilters: [],
+  pipelineMode: 'optimized',
+  showFilterPanel: false,
+  activePresetId: undefined,
+  lastPipelineStats: undefined,
 
   setFrames: (frames) => {
     if (frames.length > 0) {
@@ -219,6 +297,247 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   setCrop: (crop) => set({ crop: { ...get().crop, ...crop } }),
   setExportConfig: (config) => set({ exportConfig: { ...get().exportConfig, ...config } }),
 
+  addFilter: (filterId, params) => {
+    const state = get();
+    const def = getFilterDefinition(filterId);
+    if (!def) return;
+
+    const defaultParams = getDefaultParams(filterId);
+    const newFilter: FilterInstance = {
+      id: generateId(),
+      filterId,
+      name: def.name,
+      enabled: true,
+      params: { ...defaultParams, ...params },
+      order: state.filters.length,
+      opacity: 1,
+      blendMode: 'normal',
+    };
+    set({ filters: [...state.filters, newFilter], activePresetId: undefined });
+  },
+
+  removeFilter: (filterInstanceId) => {
+    const state = get();
+    const newFilters = state.filters
+      .filter((f) => f.id !== filterInstanceId)
+      .map((f, i) => ({ ...f, order: i }));
+    set({ filters: newFilters, activePresetId: undefined });
+  },
+
+  updateFilter: (filterInstanceId, updates) => {
+    const state = get();
+    const newFilters = state.filters.map((f) =>
+      f.id === filterInstanceId ? { ...f, ...updates } : f
+    );
+    set({ filters: newFilters, activePresetId: undefined });
+  },
+
+  updateFilterParams: (filterInstanceId, params) => {
+    const state = get();
+    const newFilters = state.filters.map((f) =>
+      f.id === filterInstanceId ? { ...f, params: { ...f.params, ...params } } : f
+    );
+    set({ filters: newFilters, activePresetId: undefined });
+  },
+
+  setFilterEnabled: (filterInstanceId, enabled) => {
+    get().updateFilter(filterInstanceId, { enabled });
+  },
+
+  setFilterOrder: (filterInstanceId, order) => {
+    const state = get();
+    const filters = [...state.filters];
+    const idx = filters.findIndex((f) => f.id === filterInstanceId);
+    if (idx === -1) return;
+
+    const [moved] = filters.splice(idx, 1);
+    filters.splice(order, 0, moved);
+    const reordered = filters.map((f, i) => ({ ...f, order: i }));
+    set({ filters: reordered, activePresetId: undefined });
+  },
+
+  moveFilter: (fromIndex, toIndex) => {
+    const state = get();
+    if (fromIndex === toIndex) return;
+    const filters = [...state.filters];
+    const [removed] = filters.splice(fromIndex, 1);
+    filters.splice(toIndex, 0, removed);
+    const reordered = filters.map((f, i) => ({ ...f, order: i }));
+    set({ filters: reordered, activePresetId: undefined });
+  },
+
+  setFilterOpacity: (filterInstanceId, opacity) => {
+    get().updateFilter(filterInstanceId, { opacity: Math.max(0, Math.min(1, opacity)) });
+  },
+
+  setFilterBlendMode: (filterInstanceId, blendMode) => {
+    get().updateFilter(filterInstanceId, { blendMode });
+  },
+
+  setFilterGroup: (filterInstanceId, group) => {
+    get().updateFilter(filterInstanceId, { group });
+  },
+
+  clearFilters: () => {
+    set({ filters: [], activePresetId: undefined });
+  },
+
+  duplicateFilter: (filterInstanceId) => {
+    const state = get();
+    const filter = state.filters.find((f) => f.id === filterInstanceId);
+    if (!filter) return;
+    const duplicate: FilterInstance = {
+      ...filter,
+      id: generateId(),
+      order: state.filters.length,
+      params: { ...filter.params },
+    };
+    set({ filters: [...state.filters, duplicate], activePresetId: undefined });
+  },
+
+  setPipelineMode: (mode) => {
+    set({ pipelineMode: mode });
+  },
+
+  setShowFilterPanel: (show) => {
+    set({ showFilterPanel: show });
+  },
+
+  applyFilterPipeline: (imageData) => {
+    const state = get();
+    const renderer = getGlobalRenderer();
+    const result = renderer.execute(imageData, state.filters, state.pipelineMode);
+    set({ lastPipelineStats: result.stats });
+    return result.success ? result.outputImageData || null : null;
+  },
+
+  validateCustomShader: (fragment) => {
+    const renderer = getGlobalRenderer();
+    return renderer.validateShader(fragment);
+  },
+
+  refreshPresets: () => {
+    const presetManager = getGlobalPresetManager();
+    set({ filterPresets: presetManager.getAllPresets() });
+  },
+
+  applyPreset: (presetId) => {
+    const presetManager = getGlobalPresetManager();
+    const filters = presetManager.applyPreset(presetId);
+    if (filters) {
+      set({ filters, activePresetId: presetId });
+    }
+  },
+
+  saveAsPreset: (name, description, tags) => {
+    const state = get();
+    if (state.filters.length === 0) return null;
+    const presetManager = getGlobalPresetManager();
+    const preset = presetManager.createPreset(name, state.filters, {
+      description: description || '',
+      tags,
+    });
+    state.refreshPresets();
+    set({ activePresetId: preset.id });
+    return preset;
+  },
+
+  deletePreset: (presetId) => {
+    const presetManager = getGlobalPresetManager();
+    const success = presetManager.deletePreset(presetId);
+    if (success) {
+      get().refreshPresets();
+      if (get().activePresetId === presetId) {
+        set({ activePresetId: undefined });
+      }
+    }
+    return success;
+  },
+
+  duplicatePreset: (presetId, newName) => {
+    const presetManager = getGlobalPresetManager();
+    const preset = presetManager.duplicatePreset(presetId, newName);
+    if (preset) {
+      get().refreshPresets();
+    }
+    return preset;
+  },
+
+  updatePreset: (presetId, updates) => {
+    const presetManager = getGlobalPresetManager();
+    const preset = presetManager.updatePreset(presetId, updates);
+    if (preset) {
+      get().refreshPresets();
+    }
+    return preset;
+  },
+
+  exportPreset: (presetId) => {
+    const presetManager = getGlobalPresetManager();
+    return presetManager.exportPreset(presetId);
+  },
+
+  importPreset: (json) => {
+    const presetManager = getGlobalPresetManager();
+    const preset = presetManager.importPreset(json);
+    if (preset) {
+      get().refreshPresets();
+    }
+    return preset;
+  },
+
+  setActivePreset: (presetId) => {
+    set({ activePresetId: presetId });
+  },
+
+  addCustomFilter: (def) => {
+    registerCustomFilter(def);
+    try {
+      const renderer = getGlobalRenderer();
+      renderer.registerCustomFilter(def);
+    } catch (e) {
+      console.warn('Failed to register custom filter in renderer:', e);
+    }
+    get().refreshCustomFilters();
+  },
+
+  removeCustomFilter: (id) => {
+    const success = unregisterCustomFilter(id);
+    if (success) {
+      const state = get();
+      const newFilters = state.filters.filter((f) => f.filterId !== id);
+      set({ customFilters: getAllCustomFilters(), filters: newFilters });
+    }
+    return success;
+  },
+
+  refreshCustomFilters: () => {
+    set({ customFilters: getAllCustomFilters() });
+  },
+
+  registerPlugin: async (plugin) => {
+    const pluginManager = getGlobalPluginManager();
+    const success = await pluginManager.registerPlugin(plugin);
+    if (success) {
+      get().refreshCustomFilters();
+    }
+    return success;
+  },
+
+  unregisterPlugin: async (pluginId) => {
+    const pluginManager = getGlobalPluginManager();
+    const plugin = pluginManager.getPlugin(pluginId);
+    const success = await pluginManager.unregisterPlugin(pluginId);
+    if (success && plugin) {
+      const state = get();
+      const pluginFilterIds = plugin.filters.map((f) => f.id);
+      const newFilters = state.filters.filter((f) => !pluginFilterIds.includes(f.filterId));
+      set({ filters: newFilters });
+      get().refreshCustomFilters();
+    }
+    return success;
+  },
+
   clearAll: () =>
     set({
       frames: [],
@@ -229,5 +548,10 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       currentFrameIndex: 0,
       showImportDialog: false,
       showExportDialog: false,
+      filters: [],
+      activePresetId: undefined,
+      lastPipelineStats: undefined,
     }),
 }));
+
+export { getFilterCategories, getFiltersByCategory, getAllFilterDefinitions };
